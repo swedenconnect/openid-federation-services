@@ -22,6 +22,7 @@ import se.swedenconnect.oidf.common.entity.entity.integration.federation.Resolve
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * In-memory implementation of {@link ResolverResponseCache}.
@@ -29,16 +30,38 @@ import java.util.concurrent.ConcurrentHashMap;
  * @author Felix Hellman
  */
 public class InMemoryResolverResponseCache implements ResolverResponseCache {
-  final Map<Long, Map<String, String>> resolverResponseCache = new ConcurrentHashMap<>();
+
+  private record SnapshotEntries(long snapshot, Map<String, String> entries) {
+  }
+
+  private final AtomicReference<SnapshotEntries> resolverResponseCache = new AtomicReference<>();
+
   @Override
   public Optional<String> get(final long snapshot, final ResolveRequest request) {
-    return Optional.ofNullable(this.resolverResponseCache.get(snapshot))
-        .flatMap(cache -> Optional.ofNullable(cache.get(request.toKey(new EntityID(request.subject())))));
+    final SnapshotEntries current = this.resolverResponseCache.get();
+    if (current == null || current.snapshot() != snapshot) {
+      return Optional.empty();
+    }
+    return Optional.ofNullable(current.entries().get(request.toKey(new EntityID(request.subject()))));
   }
 
   @Override
   public void put(final long snapshot, final ResolveRequest request, final String response) {
-    this.resolverResponseCache.computeIfAbsent(snapshot, key -> new ConcurrentHashMap<>())
-        .put(request.toKey(new EntityID(request.subject())), response);
+    final String key = request.toKey(new EntityID(request.subject()));
+    while (true) {
+      final SnapshotEntries current = this.resolverResponseCache.get();
+      if (current != null && current.snapshot() == snapshot) {
+        current.entries().put(key, response);
+        return;
+      }
+      if (current != null && current.snapshot() > snapshot) {
+        return;
+      }
+      final SnapshotEntries next = new SnapshotEntries(snapshot, new ConcurrentHashMap<>());
+      if (this.resolverResponseCache.compareAndSet(current, next)) {
+        next.entries().put(key, response);
+        return;
+      }
+    }
   }
 }
