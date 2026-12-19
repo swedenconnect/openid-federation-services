@@ -19,6 +19,7 @@ package se.swedenconnect.oidf.common.entity.entity.integration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * In-memory implementation of {@link ModuleResponseCache}.
@@ -27,16 +28,36 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class InMemoryModuleResponseCache implements ModuleResponseCache {
 
-  private final Map<Long, Map<String, CachedResponse>> cache = new ConcurrentHashMap<>();
+  private record SnapshotEntries(long snapshot, Map<String, CachedResponse> entries) {
+  }
+
+  private final AtomicReference<SnapshotEntries> cache = new AtomicReference<>();
 
   @Override
   public Optional<CachedResponse> get(final long snapshot, final String requestUri) {
-    return Optional.ofNullable(this.cache.get(snapshot))
-        .flatMap(version -> Optional.ofNullable(version.get(requestUri)));
+    final SnapshotEntries current = this.cache.get();
+    if (current == null || current.snapshot() != snapshot) {
+      return Optional.empty();
+    }
+    return Optional.ofNullable(current.entries().get(requestUri));
   }
 
   @Override
   public void put(final long snapshot, final String requestUri, final CachedResponse response) {
-    this.cache.computeIfAbsent(snapshot, key -> new ConcurrentHashMap<>()).put(requestUri, response);
+    while (true) {
+      final SnapshotEntries current = this.cache.get();
+      if (current != null && current.snapshot() == snapshot) {
+        current.entries().put(requestUri, response);
+        return;
+      }
+      if (current != null && current.snapshot() > snapshot) {
+        return;
+      }
+      final SnapshotEntries next = new SnapshotEntries(snapshot, new ConcurrentHashMap<>());
+      if (this.cache.compareAndSet(current, next)) {
+        next.entries().put(requestUri, response);
+        return;
+      }
+    }
   }
 }

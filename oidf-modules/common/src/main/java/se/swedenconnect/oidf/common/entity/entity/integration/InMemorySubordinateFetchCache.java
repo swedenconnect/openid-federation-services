@@ -21,6 +21,7 @@ import se.swedenconnect.oidf.common.entity.entity.integration.federation.FetchRe
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * In-memory implementation of {@link SubordinateFetchCache}.
@@ -29,16 +30,36 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class InMemorySubordinateFetchCache implements SubordinateFetchCache {
 
-  final Map<Long, Map<String, String>> cache = new ConcurrentHashMap<>();
+  private record SnapshotEntries(long snapshot, Map<String, String> entries) {
+  }
+
+  private final AtomicReference<SnapshotEntries> cache = new AtomicReference<>();
 
   @Override
   public Optional<String> get(final long snapshot, final FetchRequest request) {
-    return Optional.ofNullable(this.cache.get(snapshot))
-        .flatMap(version -> Optional.ofNullable(version.get(request.subject())));
+    final SnapshotEntries current = this.cache.get();
+    if (current == null || current.snapshot() != snapshot) {
+      return Optional.empty();
+    }
+    return Optional.ofNullable(current.entries().get(request.subject()));
   }
 
   @Override
   public void put(final long snapshot, final FetchRequest request, final String response) {
-    this.cache.computeIfAbsent(snapshot, key -> new ConcurrentHashMap<>()).put(request.subject(), response);
+    while (true) {
+      final SnapshotEntries current = this.cache.get();
+      if (current != null && current.snapshot() == snapshot) {
+        current.entries().put(request.subject(), response);
+        return;
+      }
+      if (current != null && current.snapshot() > snapshot) {
+        return;
+      }
+      final SnapshotEntries next = new SnapshotEntries(snapshot, new ConcurrentHashMap<>());
+      if (this.cache.compareAndSet(current, next)) {
+        next.entries().put(request.subject(), response);
+        return;
+      }
+    }
   }
 }
